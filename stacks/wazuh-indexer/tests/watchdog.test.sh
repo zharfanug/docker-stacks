@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # Tests for watchdog.sh: the REST API, docker, the clock and sleep are stubs.
 #   bash stacks/wazuh-indexer/tests/watchdog.test.sh
+#
+# ShellCheck can't follow this file's test style:
+# SC2016 SC2034  ok() evals its single-quoted check, so "$var" there is
+#                expanded later and the variables it reads are used
+# SC2030 SC2031  out=$(...; T=...; step) changes T only inside that
+#                subshell on purpose, to keep each case separate
+# SC2218         step comes from watchdog.sh; a fake step() is defined at
+#                the end for the main-loop cases
+# SC2317         stub functions (docker, api, now, ...) are called by
+#                watchdog.sh, not by this file
+# shellcheck disable=SC2016,SC2034,SC2030,SC2031,SC2218,SC2317
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 TMP=$(mktemp -d)

@@ -11,6 +11,10 @@
 # the one Java (and so OpenSearch) computes:
 #
 #   docker run --rm -v "$PWD:/t:ro" --entrypoint bash wazuh/wazuh-indexer:4.14.1 /t/tests/init-certs.test.sh
+#
+# SC2015: "check && ok ... || nok ..." is safe here, ok and nok always succeed.
+# SC2317: the subject_dn stub in scan() is called by init-certs.sh.
+# shellcheck disable=SC2015,SC2317 source-path=SCRIPTDIR
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
