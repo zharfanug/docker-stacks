@@ -5,6 +5,8 @@
 # and admin.pem.
 # Edit this template, not the written file: deploy.sh overwrites it.
 network.host: "0.0.0.0"
+# node.name; deploy.sh adds node.roles and node.attr.* (NODE_ROLES,
+# NODE_ATTRS) after it and replaces the cluster name with CLUSTER_NAME.
 node.name: "@NODE_NAME@"
 cluster.name: "wazuh-cluster"
 path.data: /var/lib/wazuh-indexer

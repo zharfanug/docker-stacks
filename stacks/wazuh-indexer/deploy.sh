@@ -107,6 +107,29 @@ INDEXER_PORT=${INDEXER_PORT:-9200}
 INDEXER_TRANSPORT_BIND=${INDEXER_TRANSPORT_BIND:-127.0.0.1}
 CLUSTER_JOIN=${CLUSTER_JOIN:-no}
 case $CLUSTER_JOIN in yes | no) ;; *) die "CLUSTER_JOIN must be yes or no" ;; esac
+CLUSTER_NAME=${CLUSTER_NAME:-wazuh-cluster}
+[[ $CLUSTER_NAME =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "CLUSTER_NAME must be 1-64 letters, digits, '.', '_' or '-'"
+roles=()
+IFS=, read -r -a node_roles <<< "${NODE_ROLES:-}"
+for r in "${node_roles[@]}"; do
+  r=${r//[[:space:]]/}
+  [ -n "$r" ] || continue
+  case $r in cluster_manager | data | ingest | remote_cluster_client) ;;
+    *) die "NODE_ROLES entry '$r' is not one of cluster_manager, data, ingest, remote_cluster_client" ;;
+  esac
+  [[ " ${roles[*]} " == *" $r "* ]] || roles+=("$r")
+done
+if [ ${#roles[@]} -gt 0 ] && [[ " ${roles[*]} " != *" cluster_manager "* ]]; then
+  [ "$CLUSTER_JOIN" = yes ] || die "a node without the cluster_manager role can't start a cluster: set CLUSTER_JOIN=yes, or add cluster_manager to NODE_ROLES"
+fi
+attrs=()
+IFS=, read -r -a node_attrs <<< "${NODE_ATTRS:-}"
+for a in "${node_attrs[@]}"; do
+  a=${a//[[:space:]]/}
+  [ -n "$a" ] || continue
+  [[ $a =~ ^[a-z][a-z0-9_]{0,31}=[A-Za-z0-9._-]{1,64}$ ]] || die "NODE_ATTRS entry '$a' must look like name=value (e.g. temp=warm)"
+  attrs+=("$a")
+done
 INDEXER_WATCHDOG=${INDEXER_WATCHDOG:-yes}
 case $INDEXER_WATCHDOG in yes | no) ;; *) die "INDEXER_WATCHDOG must be yes or no" ;; esac
 seeds=()
@@ -412,7 +435,23 @@ if [ "$cluster_mode" = 1 ]; then
 else
   discovery="discovery.type: single-node"
 fi
-os_content=$(DISCOVERY=$discovery awk '$0 == "discovery.type: single-node" { print ENVIRON["DISCOVERY"]; next } { print }' "$SRC/opensearch.yml.in" |
+# Node roles and attributes, written after node.name.
+node_extra=""
+if [ ${#roles[@]} -gt 0 ]; then
+  role_list=$(printf '"%s", ' "${roles[@]}")
+  node_extra+="node.roles: [${role_list%, }]"
+fi
+for a in "${attrs[@]}"; do
+  [ -z "$node_extra" ] || node_extra+=$'\n'
+  node_extra+="node.attr.${a%%=*}: \"${a#*=}\""
+done
+[ ${#roles[@]} -eq 0 ] || log "node roles: ${roles[*]}"
+[ ${#attrs[@]} -eq 0 ] || log "node attributes: ${attrs[*]}"
+os_content=$(DISCOVERY=$discovery NODE_EXTRA=$node_extra CLUSTER_NAME=$CLUSTER_NAME awk '
+  $0 == "discovery.type: single-node" { print ENVIRON["DISCOVERY"]; next }
+  $0 == "cluster.name: \"wazuh-cluster\"" { print "cluster.name: \"" ENVIRON["CLUSTER_NAME"] "\""; next }
+  { print }
+  /^node\.name:/ && ENVIRON["NODE_EXTRA"] != "" { print ENVIRON["NODE_EXTRA"] }' "$SRC/opensearch.yml.in" |
   sed "s/@NODE_NAME@/$STACK_NAME/g")
 if put_content "$os_yml" 0640 0 "$INDEXER_ID" "$os_content"; then
   log "wrote $os_yml"

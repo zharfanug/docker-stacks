@@ -265,8 +265,41 @@ then deploy the new node with all the certificates in its own folder.
 names) written as `cluster.initial_cluster_manager_nodes` on every node.
 A node that already belongs to the cluster ignores it; a new node needs a
 majority of the listed nodes before it could start a cluster, so a node
-that can't reach the others never starts one of its own. All nodes keep
-the default roles (cluster manager eligible and data).
+that can't reach the others never starts one of its own. By default all
+nodes have every role (cluster manager eligible and data).
+
+`CLUSTER_NAME` must be the same on every node (default `wazuh-cluster`).
+To join a cluster that wasn't built with this stack, set it to that
+cluster's name (`curl ... https://<node>:9200/` shows `cluster_name`) and
+put that cluster's certificates in `config/certs`.
+
+### Roles and attributes
+
+`NODE_ROLES` limits what a node does, e.g. a data-only node that never
+votes for the cluster manager:
+
+```sh
+NODE_ROLES=data,ingest
+CLUSTER_JOIN=yes      # required: a node without cluster_manager can't start a cluster
+```
+
+Keep three (or another odd number of) cluster manager eligible nodes;
+data-only nodes can come and go without changing the vote.
+
+`NODE_ATTRS` adds `node.attr.<name>` for shard allocation filtering, e.g.
+`NODE_ATTRS=temp=warm` on nodes with large, slow disks, then:
+
+```sh
+# move an index to the warm nodes
+curl ... -X PUT 'https://<node>:9200/<index>/_settings' -H 'Content-Type: application/json' \
+  -d '{"index.routing.allocation.require.temp": "warm"}'
+```
+
+Changing `NODE_ROLES` or `NODE_ATTRS` rewrites `opensearch.yml` and
+restarts the node on the next `deploy.sh`. Before removing the `data`
+role, move the node's shards away
+(`cluster.routing.allocation.exclude._name`); the node refuses to start
+while it still holds shard data.
 
 The nodes reach each other on port 9300 at `INDEXER_PUBLISH_HOST` (default:
 the host's first IPv4 address). Port 9300 accepts only clients with a
