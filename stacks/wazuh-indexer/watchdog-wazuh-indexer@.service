@@ -1,0 +1,29 @@
+# Installed by deploy.sh of stacks/wazuh-indexer; one instance per STACK_NAME.
+# Restarts the indexer container when OpenSearch bug #19150 leaves a primary
+# shard "not in primary mode" (see /stacks/<STACK_NAME>/watchdog.sh).
+# Failed with exit code 3 = halted after 3 restarts in 24 hours: check the
+# cluster, remove /var/lib/watchdog-wazuh-indexer/<STACK_NAME>/halted, then
+# systemctl restart watchdog-wazuh-indexer@<STACK_NAME>.
+[Unit]
+Description=Wazuh indexer watchdog for %i
+After=docker.service
+Requires=docker.service
+RequiresMountsFor=/stacks/%i
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /stacks/%i/watchdog.sh %i
+Restart=on-failure
+RestartSec=60
+# 3 = halted: stay failed until an admin acts.
+RestartPreventExitStatus=3
+SyslogIdentifier=watchdog-wazuh-indexer
+StateDirectory=watchdog-wazuh-indexer/%i
+RuntimeDirectory=watchdog-wazuh-indexer/%i
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

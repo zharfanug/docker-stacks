@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Adds /stacks to the host's file integrity checks (AIDE) and audit rules
-# (auditd), for every stack, present and future. Run once per host, after
-# /stacks exists (scripts/data-disk.sh or a stack's deploy.sh):
+# Adds /stacks to the host's audit rules (auditd), for every stack, present
+# and future. Run once per host, after /stacks exists (scripts/data-disk.sh
+# or a stack's deploy.sh):
 #
 #   sudo scripts/harden.sh
 #
 # New audit rules load at the next boot only (the rules are locked).
+# /stacks is not in AIDE: a change is recorded once, by auditd, when it is
+# made, instead of being reported every day until accepted.
 set -euo pipefail
 
 STACKS=/stacks
-AIDE_FILE=/etc/aide/aide.conf.d/70_aide_docker_stacks
 AUDIT_FILE=/etc/audit/rules.d/70-docker-stacks.rules
+# Written by earlier versions of this script; removed.
+OLD_AIDE_FILE=/etc/aide/aide.conf.d/70_aide_docker_stacks
 
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'harden.sh: %s\n' "$*" >&2; exit 1; }
@@ -18,7 +21,6 @@ die() { printf 'harden.sh: %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "run as root: sudo $0"
 # A watch on a missing directory stops the whole audit rule load at boot.
 [ -d "$STACKS" ] || die "$STACKS does not exist yet; create it first (scripts/data-disk.sh)"
-[ -d /etc/aide/aide.conf.d ] || die "AIDE is not installed"
 [ -d /etc/audit/rules.d ] || die "auditd is not installed"
 
 # Writes $2 to $1 (mode $3) if the content differs; returns 0 if it changed.
@@ -31,12 +33,6 @@ put() {
   mv "$tmp" "$file"
 }
 
-aide_rules='# docker-stacks: configuration, certificates, passwords and CAs of every
-# stack in /stacks. Not their data/ and logs/ folders: they change all the time.
-/stacks Full
-!/stacks/[^/]+/data(/|$)
-!/stacks/[^/]+/logs(/|$)'
-
 audit_rules='## docker-stacks: changes under /stacks by logged-in users (also through
 ## sudo). Containers write with no login id (auid unset), so the data the
 ## stacks write themselves is not recorded.
@@ -47,14 +43,11 @@ audit_rules='## docker-stacks: changes under /stacks by logged-in users (also th
 -a always,exit -F arch=b64 -F path=/usr/bin/docker -F perm=x -F auid>=1000 -F auid!=unset -F key=docker-cmd
 -a always,exit -F arch=b32 -F path=/usr/bin/docker -F perm=x -F auid>=1000 -F auid!=unset -F key=docker-cmd'
 
-if put "$AIDE_FILE" "$aide_rules" 0644; then
-  log "AIDE: wrote $AIDE_FILE"
-  if ! aide --config /etc/aide/aide.conf --config-check >/dev/null; then
-    rm -f "$AIDE_FILE"
-    die "AIDE rejected $AIDE_FILE; removed it again"
-  fi
-else
-  log "AIDE: $AIDE_FILE unchanged"
+aide_removed=0
+if [ -e "$OLD_AIDE_FILE" ]; then
+  rm -f "$OLD_AIDE_FILE"
+  aide_removed=1
+  log "AIDE: removed $OLD_AIDE_FILE (/stacks is no longer in AIDE)"
 fi
 
 reboot_needed=0
@@ -76,5 +69,7 @@ if [ "$reboot_needed" = 1 ]; then
 else
   echo "The audit rules are loaded."
 fi
-echo "After reviewing the next AIDE report (new files in /stacks, /etc/aide):"
-echo "  sudo aide-accept"
+if [ "$aide_removed" = 1 ]; then
+  echo "The next AIDE report shows the removed file in /etc/aide; after reviewing it:"
+  echo "  sudo aide-accept"
+fi

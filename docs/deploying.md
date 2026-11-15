@@ -3,7 +3,7 @@
 The stacks are made for a hardened Debian host with Docker Engine (Docker
 CE, the admin user in the `docker` group, `/tmp` mounted `noexec`, AIDE and
 auditd with locked rules). They work on any Debian host with Docker and
-the Compose plugin; the AIDE / auditd step is then optional.
+the Compose plugin; the auditd step is then optional.
 
 Every stack instance lives in its own folder, `/stacks/<STACK_NAME>/`: its
 Compose file, configuration, certificates, passwords, data and logs (bind
@@ -30,15 +30,13 @@ stack's `deploy.sh` copies what the instance needs into its folder.
    Without a data disk, `deploy.sh` refuses to run unless
    `STACKS_ON_SYSTEM_DISK=yes` is set.
 
-2. **Integrity and audit.** After `/stacks` exists:
+2. **Audit.** After `/stacks` exists:
 
    ```sh
    sudo scripts/harden.sh
    sudo reboot
    ```
 
-   - AIDE watches everything under `/stacks` except each stack's `data/`
-     and `logs/` folders (`/etc/aide/aide.conf.d/70_aide_docker_stacks`).
    - auditd records changes under `/stacks` made by logged-in users, also
      through `sudo`, key `docker-stacks`
      (`/etc/audit/rules.d/70-docker-stacks.rules`). Containers write with
@@ -50,8 +48,14 @@ stack's `deploy.sh` copies what the instance needs into its folder.
    - The audit rules are locked at boot: the new rules are loaded by the
      reboot.
 
-   Both cover every stack, present and future: there is no need to run it
-   again for a new stack.
+   - `/stacks` is not in AIDE: a change there is recorded once, when it is
+     made, instead of being reported in every daily AIDE report until
+     accepted. A host set up with an earlier `harden.sh` has
+     `/etc/aide/aide.conf.d/70_aide_docker_stacks`: run `harden.sh` again
+     to remove it, then `sudo aide-accept`.
+
+   The rules cover every stack, present and future: there is no need to run
+   it again for a new stack.
 
 ## Per stack
 
@@ -79,21 +83,22 @@ passwords and data, and applies changed settings. Running it with a
 different `.env` for the same `STACK_NAME` overwrites the instance's copy
 (it says so). The image is pulled only when it isn't on the host yet.
 
-After the first deploy, the next daily AIDE report lists the new files
-under `/stacks` (and the configuration files the scripts added). Review
-it, then accept it:
-
-```sh
-sudo less /var/log/aide/aide.log
-sudo aide-accept
-```
-
 ## Reading the audit log
 
 ```sh
-sudo ausearch -i -k docker-stacks     # changes under /stacks
-sudo ausearch -i -k docker-cmd        # docker commands, with arguments
+sudo ausearch -i -f /stacks/<STACK_NAME>   # every change to that instance
+sudo ausearch -i -k docker-cmd             # docker commands, with arguments
 ```
+
+Search by path (`-f`), not only by key: auditd stores one key per event,
+the first matching rule's. Writes, new and deleted files under `/stacks`
+get `docker-stacks`, but owner and mode changes (`chown`, `chmod`) match
+the host's own rule first and get its key (`perm_mod` on the hardened
+image).
+
+`deploy.sh` changes a file only when it differs from what it should be,
+so a run with nothing new leaves nothing in the audit log; a real change
+shows only the files it touched.
 
 In scripts, add `--input-logs`: without it `ausearch` reads standard input
 when that isn't a terminal.

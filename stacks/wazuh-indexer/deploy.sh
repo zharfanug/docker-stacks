@@ -19,6 +19,62 @@ log() { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'deploy.sh: %s\n' "$*" >&2; exit 1; }
 
+# Everything below changes a file or folder only when it differs from what
+# it should be, so a run with nothing new writes nothing (and leaves nothing
+# in the audit log).
+
+# perm_ok MODE UID GID PATH: true if PATH already has that mode and owner.
+perm_ok() { [ "$(stat -c '%a %u %g' "$4")" = "$(printf '%o' "$((8#$1))") $2 $3" ]; }
+
+# set_perm MODE UID GID PATH...: fixes mode and owner where they differ.
+set_perm() {
+  local mode=$1 uid=$2 gid=$3 p
+  shift 3
+  for p in "$@"; do
+    perm_ok "$mode" "$uid" "$gid" "$p" && continue
+    [ "${quiet_perm:-0}" = 1 ] || log "owner/mode of $p -> $uid:$gid $mode"
+    chown "$uid:$gid" "$p"
+    chmod "$mode" "$p"
+  done
+}
+
+# ensure_dir MODE UID GID DIR...: creates missing folders, fixes the others.
+ensure_dir() {
+  local mode=$1 uid=$2 gid=$3 d
+  shift 3
+  for d in "$@"; do
+    if [ -d "$d" ]; then set_perm "$mode" "$uid" "$gid" "$d"
+    else install -d -m "$mode" -o "$uid" -g "$gid" "$d"; fi
+  done
+}
+
+# put_content FILE MODE UID GID CONTENT: writes CONTENT (plus a newline) to
+# FILE if it differs; returns 0 if the content changed, 1 if not. Owner and
+# mode are fixed either way.
+put_content() {
+  local file=$1 mode=$2 uid=$3 gid=$4 content=$5 tmp
+  if [ -f "$file" ] && [ "$(cat "$file")" = "$content" ]; then
+    set_perm "$mode" "$uid" "$gid" "$file"
+    return 1
+  fi
+  tmp=$(mktemp "$file.XXXXXX")
+  printf '%s\n' "$content" > "$tmp"
+  chown "$uid:$gid" "$tmp"
+  chmod "$mode" "$tmp"
+  mv "$tmp" "$file"
+}
+
+# put_copy SRC DST MODE UID GID: copies SRC to DST if they differ; returns 0
+# if the content changed, 1 if not. Owner and mode are fixed either way.
+put_copy() {
+  local src=$1 dst=$2 mode=$3 uid=$4 gid=$5
+  if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+    set_perm "$mode" "$uid" "$gid" "$dst"
+    return 1
+  fi
+  install -m "$mode" -o "$uid" -g "$gid" "$src" "$dst"
+}
+
 [ "$(id -u)" -eq 0 ] || die "run as root: sudo $0"
 env_file=$(readlink -f "${1:-$SRC/.env}")
 [ -f "$env_file" ] || die "$env_file not found: copy .env.example to .env and edit it"
@@ -48,6 +104,38 @@ else
 fi
 INDEXER_BIND=${INDEXER_BIND:-0.0.0.0}
 INDEXER_PORT=${INDEXER_PORT:-9200}
+INDEXER_TRANSPORT_BIND=${INDEXER_TRANSPORT_BIND:-127.0.0.1}
+CLUSTER_JOIN=${CLUSTER_JOIN:-no}
+case $CLUSTER_JOIN in yes | no) ;; *) die "CLUSTER_JOIN must be yes or no" ;; esac
+INDEXER_WATCHDOG=${INDEXER_WATCHDOG:-yes}
+case $INDEXER_WATCHDOG in yes | no) ;; *) die "INDEXER_WATCHDOG must be yes or no" ;; esac
+seeds=()
+IFS=, read -r -a cluster_hosts <<< "${CLUSTER_HOSTS:-}"
+for h in "${cluster_hosts[@]}"; do
+  h=${h//[[:space:]]/}
+  [ -n "$h" ] || continue
+  [[ $h =~ ^[A-Za-z0-9.-]+$ ]] || die "CLUSTER_HOSTS entry '$h' is neither an IPv4 address nor a host name"
+  seeds+=("$h")
+done
+managers=()
+IFS=, read -r -a cluster_managers <<< "${CLUSTER_MANAGER_NODES:-}"
+for m in "${cluster_managers[@]}"; do
+  m=${m//[[:space:]]/}
+  [ -n "$m" ] || continue
+  [[ $m =~ ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$ ]] || die "CLUSTER_MANAGER_NODES entry '$m' is not a node name (a STACK_NAME)"
+  managers+=("$m")
+done
+if [ ${#seeds[@]} -gt 0 ]; then
+  cluster_mode=1
+  [ "$INDEXER_TRANSPORT_BIND" != 127.0.0.1 ] ||
+    die "in a cluster the other nodes must reach port 9300: set INDEXER_TRANSPORT_BIND (an address of this host, or 0.0.0.0)"
+  publish_host=${INDEXER_PUBLISH_HOST:-$(ip -4 -o addr show scope global | awk '$2 !~ /^(docker0|br-|veth)/ {sub(/\/.*/, "", $4); print $4; exit}')}
+  [[ $publish_host =~ ^[A-Za-z0-9.-]+$ ]] || die "can't tell this host's address; set INDEXER_PUBLISH_HOST"
+else
+  cluster_mode=0
+  [ "$CLUSTER_JOIN" = no ] || die "CLUSTER_JOIN=yes needs CLUSTER_HOSTS (the nodes of the cluster to join)"
+  [ ${#managers[@]} -eq 0 ] || die "CLUSTER_MANAGER_NODES needs CLUSTER_HOSTS"
+fi
 command -v docker >/dev/null || die "docker not found"
 docker compose version >/dev/null 2>&1 || die "the docker compose plugin is not installed"
 command -v openssl >/dev/null || die "openssl not found"
@@ -66,21 +154,25 @@ if ! mountpoint -q "$STACKS"; then
   [ "${STACKS_ON_SYSTEM_DISK:-}" = yes ] ||
     die "$STACKS is not a mounted data disk (see scripts/data-disk.sh). Indexer data on the system disk can fill it, and auditd halts the VM at 3 % free. Set STACKS_ON_SYSTEM_DISK=yes to deploy there anyway."
   warn "$STACKS is on the system disk (STACKS_ON_SYSTEM_DISK=yes)"
-  install -d -m 0755 "$STACKS"
+  ensure_dir 0755 0 0 "$STACKS"
 fi
 
 # --- kernel setting required by the indexer ----------------------------------
-log "vm.max_map_count = 262144 (/etc/sysctl.d/90-wazuh-indexer.conf)"
-printf '# Wazuh indexer (OpenSearch): memory-mapped index files.\nvm.max_map_count = 262144\n' \
-  > /etc/sysctl.d/90-wazuh-indexer.conf
-sysctl -q -p /etc/sysctl.d/90-wazuh-indexer.conf
+sysctl_file=/etc/sysctl.d/90-wazuh-indexer.conf
+if put_content "$sysctl_file" 0644 0 0 \
+  $'# Wazuh indexer (OpenSearch): memory-mapped index files.\nvm.max_map_count = 262144'; then
+  log "vm.max_map_count = 262144 ($sysctl_file)"
+fi
+if [ "$(sysctl -n vm.max_map_count)" -lt 262144 ]; then
+  sysctl -q -p "$sysctl_file"
+fi
 
 # --- directories -------------------------------------------------------------
 log "directories in $dir"
-install -d -m 0755 "$dir"
-install -d -m 0750 -o 0 -g "$INDEXER_ID" "$dir/config" "$certs"
-install -d -m 0700 -o 0 -g 0 "$ca" "$dir/credentials"
-install -d -m 0750 -o "$INDEXER_ID" -g "$INDEXER_ID" "$dir/data" "$dir/logs"
+ensure_dir 0755 0 0 "$dir"
+ensure_dir 0750 0 "$INDEXER_ID" "$dir/config" "$certs" "$certs/nodes"
+ensure_dir 0700 0 0 "$ca" "$dir/credentials"
+ensure_dir 0750 "$INDEXER_ID" "$INDEXER_ID" "$dir/data" "$dir/logs"
 umask 077
 
 if docker image inspect "$image" >/dev/null 2>&1; then
@@ -135,34 +227,91 @@ place() {
   rm -f "$ca/$1.pem" "$ca/$1-key.pem"
 }
 
-if [ ! -s "$ca/root-ca.key" ]; then
-  log "new root CA in $ca (back it up: it issues the certificates of every other Wazuh node)"
-  openssl req -x509 -new -nodes -newkey rsa:2048 -sha256 -days 3650 \
-    -subj "/OU=Wazuh/O=Wazuh/L=California" -keyout "$ca/root-ca.key" -out "$ca/root-ca.pem" 2>/dev/null
-  rm -f "$certs"/indexer*.pem "$certs"/admin*.pem   # signed by a CA that is gone
+# Certificates in config/certs that this stack's CA did not issue were put
+# there by the administrator: keep all of them, only check them.
+external=0
+if [ -s "$certs/indexer.pem" ] &&
+  ! { [ -s "$ca/root-ca.pem" ] && openssl verify -CAfile "$ca/root-ca.pem" "$certs/indexer.pem" >/dev/null 2>&1; }; then
+  external=1
 fi
-install -m 0640 -o 0 -g "$INDEXER_ID" "$ca/root-ca.pem" "$certs/root-ca.pem"
 
-if [ -s "$certs/indexer.pem" ] && [ -s "$certs/indexer-key.pem" ]; then
-  log "keeping the indexer certificate (delete $certs/indexer*.pem and run again to issue a new one)"
-  have=$(openssl x509 -in "$certs/indexer.pem" -noout -ext subjectAltName 2>/dev/null |
-    tail -n +2 | tr -d ' ' | sed 's/IPAddress:/IP:/g' | tr ',' '\n')
-  missing=$(printf '%s\n' "${sans[@]}" | grep -vxF -f <(printf '%s\n' "$have") || true)
-  if [ -n "$missing" ]; then
-    warn "the indexer certificate does not cover: $(printf '%s' "$missing" | paste -sd' ' -)"
-    warn "clients using those names or addresses will fail TLS checks; to reissue: sudo rm $certs/indexer.pem $certs/indexer-key.pem && sudo $0 ${1:-}"
-  fi
-else
-  log "indexer certificate CN=$STACK_NAME, $san_list"
-  issue indexer "$STACK_NAME" "$san_list"
-  place indexer
+# Public key of a certificate or private key, to compare the two.
+pubkey() {
+  if [ "$1" = x509 ]; then openssl x509 -in "$2" -noout -pubkey; else openssl pkey -in "$2" -pubout; fi 2>/dev/null |
+    openssl pkey -pubin -outform DER 2>/dev/null | sha256sum
+}
+
+if [ "$CLUSTER_JOIN" = yes ] && [ "$external" = 0 ]; then
+  die "joining a cluster needs the cluster's certificates (root-ca.pem, indexer.pem, indexer-key.pem, admin.pem, admin-key.pem) in $certs; copy them there (root:$INDEXER_ID, 0640) and run again"
 fi
-if [ -s "$certs/admin.pem" ] && [ -s "$certs/admin-key.pem" ]; then
-  log "keeping the admin certificate"
+
+if [ "$external" = 1 ]; then
+  log "keeping the certificates in $certs: not issued by this stack's CA (provided by the administrator)"
+  for f in root-ca.pem indexer.pem indexer-key.pem admin.pem admin-key.pem; do
+    [ -s "$certs/$f" ] || die "$certs/$f is missing"
+  done
+  for n in indexer admin; do
+    head -n 1 "$certs/$n-key.pem" | grep -qx -- '-----BEGIN PRIVATE KEY-----' ||
+      die "$certs/$n-key.pem must be an unencrypted PKCS#8 key (BEGIN PRIVATE KEY); convert it with: openssl pkcs8 -topk8 -nocrypt -in old.pem -out $n-key.pem"
+    [ "$(pubkey pkey "$certs/$n-key.pem")" = "$(pubkey x509 "$certs/$n.pem")" ] ||
+      die "$certs/$n-key.pem does not belong to $certs/$n.pem"
+    out=$(openssl verify -CAfile "$certs/root-ca.pem" -untrusted "$certs/$n.pem" "$certs/$n.pem" 2>&1) ||
+      die "$certs/$n.pem does not verify against $certs/root-ca.pem: $out"
+  done
+  set_perm 0640 0 "$INDEXER_ID" "$certs"/{root-ca,indexer,indexer-key,admin,admin-key}.pem
+  log "  indexer: $(openssl x509 -in "$certs/indexer.pem" -noout -subject -nameopt RFC2253 | sed 's/^subject=//')"
+  log "  admin:   $(openssl x509 -in "$certs/admin.pem" -noout -subject -nameopt RFC2253 | sed 's/^subject=//')"
 else
-  log "admin certificate CN=admin"
-  issue admin admin
-  place admin
+  if [ ! -s "$ca/root-ca.key" ]; then
+    log "new root CA in $ca (back it up: it issues the certificates of every other Wazuh node)"
+    openssl req -x509 -new -nodes -newkey rsa:2048 -sha256 -days 3650 \
+      -subj "/OU=Wazuh/O=Wazuh/L=California" -keyout "$ca/root-ca.key" -out "$ca/root-ca.pem" 2>/dev/null
+    rm -f "$certs"/admin*.pem   # signed by a CA that is gone
+  fi
+  put_copy "$ca/root-ca.pem" "$certs/root-ca.pem" 0640 0 "$INDEXER_ID" || true
+
+  if [ -s "$certs/indexer.pem" ] && [ -s "$certs/indexer-key.pem" ]; then
+    log "keeping the indexer certificate (delete $certs/indexer*.pem and run again to issue a new one)"
+    have=$(openssl x509 -in "$certs/indexer.pem" -noout -ext subjectAltName 2>/dev/null |
+      tail -n +2 | tr -d ' ' | sed 's/IPAddress:/IP:/g' | tr ',' '\n')
+    missing=$(printf '%s\n' "${sans[@]}" | grep -vxF -f <(printf '%s\n' "$have") || true)
+    if [ -n "$missing" ]; then
+      warn "the indexer certificate does not cover: $(printf '%s' "$missing" | paste -sd' ' -)"
+      warn "clients using those names or addresses will fail TLS checks; to reissue: sudo rm $certs/indexer.pem $certs/indexer-key.pem && sudo $0 ${1:-}"
+    fi
+  else
+    log "indexer certificate CN=$STACK_NAME, $san_list"
+    issue indexer "$STACK_NAME" "$san_list"
+    place indexer
+  fi
+  if [ -s "$certs/admin.pem" ] && [ -s "$certs/admin-key.pem" ]; then
+    log "keeping the admin certificate"
+  else
+    log "admin certificate CN=admin"
+    issue admin admin
+    place admin
+  fi
+fi
+
+# config/certs/nodes/: certificates of the cluster's nodes (no keys); their
+# subjects join nodes_dn at container start (init-certs.sh).
+node_certs=()
+for f in "$certs/nodes"/*.pem; do
+  [ -e "$f" ] || continue
+  case $f in *-key.pem) die "$f: private keys don't belong in $certs/nodes, only the nodes' certificates" ;; esac
+  ! grep -q 'PRIVATE KEY' "$f" || die "$f holds a private key; put only the nodes' certificates in $certs/nodes"
+  out=$(openssl verify -CAfile "$certs/root-ca.pem" -untrusted "$f" "$f" 2>&1) ||
+    die "$f does not verify against $certs/root-ca.pem: $out"
+  set_perm 0640 0 "$INDEXER_ID" "$f"
+  node_certs+=("$f")
+done
+if [ ${#node_certs[@]} -gt 0 ]; then
+  log "nodes_dn: this node's certificate and ${#node_certs[@]} in $certs/nodes"
+  for f in "${node_certs[@]}"; do
+    log "  $(basename "$f"): $(openssl x509 -in "$f" -noout -subject -nameopt RFC2253 | sed 's/^subject=//')"
+  done
+elif [ "$cluster_mode" = 1 ]; then
+  log "nodes_dn: only this node's own certificate; with a certificate per node, put every node's certificate in $certs/nodes"
 fi
 
 # --- passwords ---------------------------------------------------------------
@@ -187,7 +336,16 @@ hash_password() {
   printf '%s' "$h"
 }
 
-if [ -s "$cred" ] && [ -s "$users" ]; then
+if [ "$CLUSTER_JOIN" = yes ]; then
+  # The users live in the cluster's security index; this node only needs
+  # the file to exist (it is read when a cluster is created, never here).
+  if [ ! -s "$users" ]; then
+    log "joining a cluster: no users or passwords of its own (they are the cluster's)"
+    printf -- '---\n# This node joined an existing cluster: its users are in the cluster.\n_meta:\n  type: "internalusers"\n  config_version: 2\n' > "$users"
+    chown 0:"$INDEXER_ID" "$users"
+    chmod 0640 "$users"
+  fi
+elif [ -s "$cred" ] && [ -s "$users" ]; then
   log "keeping the existing passwords ($cred)"
 elif [ -e "$cred" ] || [ -e "$users" ]; then
   die "only one of $cred and $users exists; restore the other from a backup"
@@ -238,24 +396,44 @@ fi
 
 # --- configuration and Compose files -----------------------------------------
 config_changed=0
-tmp=$(mktemp "$dir/config/.opensearch.XXXXXX")
-sed "s/@NODE_NAME@/$STACK_NAME/g" "$SRC/opensearch.yml.in" > "$tmp"
-if ! cmp -s "$tmp" "$os_yml"; then
-  log "writing $os_yml"
-  install -m 0640 -o 0 -g "$INDEXER_ID" "$tmp" "$os_yml"
+if [ "$cluster_mode" = 1 ]; then
+  seed_list=$(printf '"%s:9300", ' "${seeds[@]}")
+  discovery="discovery.seed_hosts: [${seed_list%, }]"$'\n'"network.publish_host: \"$publish_host\""
+  # The nodes that may form the cluster. Ignored by a node that already
+  # belongs to one; a new node needs a majority of them to bootstrap.
+  # Without CLUSTER_MANAGER_NODES only a new first node names itself.
+  if [ ${#managers[@]} -gt 0 ]; then
+    manager_list=$(printf '"%s", ' "${managers[@]}")
+    discovery+=$'\n'"cluster.initial_cluster_manager_nodes: [${manager_list%, }]"
+  elif [ "$CLUSTER_JOIN" = no ] && [ -z "$(ls -A "$dir/data")" ]; then
+    discovery+=$'\n'"cluster.initial_cluster_manager_nodes: [\"$STACK_NAME\"]"
+  fi
+  log "cluster: seed hosts ${seeds[*]}, publishing $publish_host:9300$([ "$CLUSTER_JOIN" = yes ] && echo ", joining")${managers:+, initial cluster managers ${managers[*]}}"
+else
+  discovery="discovery.type: single-node"
+fi
+os_content=$(DISCOVERY=$discovery awk '$0 == "discovery.type: single-node" { print ENVIRON["DISCOVERY"]; next } { print }' "$SRC/opensearch.yml.in" |
+  sed "s/@NODE_NAME@/$STACK_NAME/g")
+if put_content "$os_yml" 0640 0 "$INDEXER_ID" "$os_content"; then
+  log "wrote $os_yml"
   config_changed=1
 fi
-rm -f "$tmp"
 log "JVM heap $INDEXER_HEAP ($heap_from)"
-printf '# Written by deploy.sh from INDEXER_HEAP; run deploy.sh to change it.\nOPENSEARCH_JAVA_OPTS=-Xms%s -Xmx%s\n' \
-  "$INDEXER_HEAP" "$INDEXER_HEAP" > "$dir/config/$STACK_NAME-jvm.env"
-chmod 0644 "$dir/config/$STACK_NAME-jvm.env"
-install -m 0644 -o 0 -g 0 "$SRC/docker-compose.yml" "$dir/docker-compose.yml"
-if ! [ "$env_file" -ef "$dir/.env" ]; then
-  if [ -f "$dir/.env" ] && ! cmp -s "$env_file" "$dir/.env"; then
-    log "updating $dir/.env from $env_file"
-  fi
-  install -m 0644 -o 0 -g 0 "$env_file" "$dir/.env"
+if put_content "$dir/config/$STACK_NAME-jvm.env" 0644 0 0 \
+  "$(printf '# Written by deploy.sh from INDEXER_HEAP; run deploy.sh to change it.\nOPENSEARCH_JAVA_OPTS=-Xms%s -Xmx%s' "$INDEXER_HEAP" "$INDEXER_HEAP")"; then
+  log "wrote $dir/config/$STACK_NAME-jvm.env"
+fi
+if put_copy "$SRC/init-certs.sh" "$dir/init-certs.sh" 0644 0 0; then
+  log "wrote $dir/init-certs.sh"
+  config_changed=1
+fi
+if put_copy "$SRC/docker-compose.yml" "$dir/docker-compose.yml" 0644 0 0; then
+  log "wrote $dir/docker-compose.yml"
+fi
+if [ "$env_file" -ef "$dir/.env" ]; then
+  set_perm 0644 0 0 "$dir/.env"
+elif put_copy "$env_file" "$dir/.env" 0644 0 0; then
+  log "wrote $dir/.env from $env_file"
 fi
 
 # --- start -------------------------------------------------------------------
@@ -264,7 +442,7 @@ docker container inspect "$STACK_NAME" >/dev/null 2>&1 && existed=1
 log "starting $STACK_NAME"
 "${compose[@]}" up -d
 if [ "$existed" = 1 ] && [ "$config_changed" = 1 ]; then
-  log "restarting $STACK_NAME for the new opensearch.yml"
+  log "restarting $STACK_NAME for the new opensearch.yml / init-certs.sh"
   "${compose[@]}" restart indexer
 fi
 
@@ -282,24 +460,93 @@ fi
 
 host=$INDEXER_BIND
 [ "$host" = 0.0.0.0 ] && host=127.0.0.1
-admin_pw=$(sed -n 's/^WAZUH_INDEXER_ADMIN_PASSWORD=//p' "$cred")
-health=$(printf 'user = "admin:%s"\n' "$admin_pw" |
-  curl -sS --cacert "$certs/root-ca.pem" --config - "https://$host:$INDEXER_PORT/_cluster/health") ||
-  die "the indexer does not answer on https://$host:$INDEXER_PORT"
-unset admin_pw
+# Connect to $host, but check the certificate against a name it holds (the
+# first DNS name; "*" of a wildcard replaced by the instance name).
+tls_name=$(openssl x509 -in "$certs/indexer.pem" -noout -ext subjectAltName 2>/dev/null |
+  tail -n +2 | tr ',' '\n' | sed -n 's/^ *DNS://p' | head -n 1)
+tls_name=${tls_name/#\*/$STACK_NAME}
+tls_name=${tls_name:-$host}
+# As admin: with the password where this node has one, else (a node that
+# joined a cluster) with the admin certificate.
+api() {
+  local auth=(--cert "$certs/admin.pem" --key "$certs/admin-key.pem")
+  if [ -s "$cred" ]; then
+    printf 'user = "admin:%s"\n' "$(sed -n 's/^WAZUH_INDEXER_ADMIN_PASSWORD=//p' "$cred")" |
+      curl -sS --cacert "$certs/root-ca.pem" --connect-to "$tls_name:$INDEXER_PORT:$host:$INDEXER_PORT" \
+        --config - "https://$tls_name:$INDEXER_PORT/$1"
+  else
+    curl -sS --cacert "$certs/root-ca.pem" --connect-to "$tls_name:$INDEXER_PORT:$host:$INDEXER_PORT" \
+      "${auth[@]}" "https://$tls_name:$INDEXER_PORT/$1"
+  fi
+}
+health=$(api _cluster/health) ||
+  die "the indexer does not answer on https://$host:$INDEXER_PORT (checked as $tls_name)"
 cluster=$(printf '%s' "$health" | grep -o '"status":"[a-z]*"' | cut -d'"' -f4)
 [ -n "$cluster" ] || die "admin login failed: $health"
+nodes=$(api '_cat/nodes?h=name' | sort | paste -sd' ' -)
+if [ "$cluster_mode" = 1 ]; then
+  grep -qw -- "$STACK_NAME" <<< "$nodes" || die "$STACK_NAME is not in the cluster's nodes ($nodes)"
+fi
+
+# --- watchdog (cluster only) ---------------------------------------------------
+# Restarts this node's container when OpenSearch bug #19150 leaves a primary
+# shard "not in primary mode" after the cluster lost its cluster manager
+# (watchdog.sh). A long-running service, not a timer: no systemd start/stop
+# records every minute.
+wd_unit=/etc/systemd/system/watchdog-wazuh-indexer@.service
+wd_svc=watchdog-wazuh-indexer@$STACK_NAME.service
+wd_halted=/var/lib/watchdog-wazuh-indexer/$STACK_NAME/halted
+if [ "$cluster_mode" = 1 ] && [ "$INDEXER_WATCHDOG" = yes ]; then
+  wd_changed=0
+  if put_copy "$SRC/watchdog.sh" "$dir/watchdog.sh" 0750 0 0; then
+    log "wrote $dir/watchdog.sh"
+    wd_changed=1
+  fi
+  if put_copy "$SRC/watchdog-wazuh-indexer@.service" "$wd_unit" 0644 0 0; then
+    log "wrote $wd_unit"
+    systemctl daemon-reload
+    wd_changed=1
+  fi
+  if ! systemctl is-enabled -q "$wd_svc" 2>/dev/null; then
+    systemctl enable -q "$wd_svc"
+    log "watchdog $wd_svc enabled"
+  fi
+  if [ -e "$wd_halted" ]; then
+    # Halted after 3 restarts in 24 hours: leave it failed for the admin.
+    warn "watchdog $wd_svc is halted (3 restarts in 24 hours); check the cluster, then: sudo rm $wd_halted && sudo systemctl restart $wd_svc"
+    watchdog_state="HALTED ($wd_svc): see the warning above"
+  else
+    if ! systemctl is-active -q "$wd_svc"; then
+      systemctl start "$wd_svc"
+      log "watchdog $wd_svc started"
+    elif [ "$wd_changed" = 1 ]; then
+      systemctl restart "$wd_svc"
+      log "watchdog $wd_svc restarted (new version)"
+    fi
+    wd_count=0
+    if [ -s "${wd_halted%/*}/restarts" ]; then
+      wd_count=$(awk -v s=$(( $(date +%s) - 86400 )) '$1 >= s' "${wd_halted%/*}/restarts" | wc -l)
+    fi
+    watchdog_state="running ($wd_svc), $wd_count of 3 restarts used in the last 24 hours"
+  fi
+else
+  if systemctl is-enabled -q "$wd_svc" 2>/dev/null || systemctl is-active -q "$wd_svc" 2>/dev/null; then
+    systemctl disable -q --now "$wd_svc"
+    log "watchdog $wd_svc stopped and disabled"
+  fi
+  watchdog_state="off$([ "$cluster_mode" = 1 ] && echo " (INDEXER_WATCHDOG=no)" || echo " (single node)")"
+fi
 
 cat <<EOF
 
-$STACK_NAME is running: cluster status $cluster.
+$STACK_NAME is running: cluster status $cluster, nodes: $nodes.
   REST API     https://$INDEXER_BIND:$INDEXER_PORT  (published on every interface when 0.0.0.0)
-  passwords    $cred  (root only)
+  passwords    $([ -s "$cred" ] && echo "$cred  (root only)" || echo "none on this node: those of the cluster")
   root CA      $ca  (root only; back it up)
   manage       cd $dir && docker compose ps | logs | restart
+  watchdog     $watchdog_state
 
 Next:
   - scripts/harden.sh, once per host, if not done yet (needs a reboot)
-  - sudo aide-accept, after reviewing the next AIDE report
   - restrict who can reach port $INDEXER_PORT: docs/wazuh-indexer.md
 EOF

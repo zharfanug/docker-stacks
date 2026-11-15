@@ -1,11 +1,17 @@
-# Wazuh indexer configuration, rendered by deploy.sh into
-# /stacks/<STACK_NAME>/config/opensearch.yml (@NODE_NAME@ = STACK_NAME).
-# Edit this template, not the rendered file: deploy.sh overwrites it.
+# Wazuh indexer configuration template. deploy.sh writes it to
+# /stacks/<STACK_NAME>/config/<STACK_NAME>-opensearch.yml (@NODE_NAME@ =
+# STACK_NAME); at every container start init-certs.sh replaces the DNs
+# under nodes_dn and admin_dn with the subjects of config/certs/indexer.pem
+# and admin.pem.
+# Edit this template, not the written file: deploy.sh overwrites it.
 network.host: "0.0.0.0"
 node.name: "@NODE_NAME@"
 cluster.name: "wazuh-cluster"
 path.data: /var/lib/wazuh-indexer
 path.logs: /var/log/wazuh-indexer
+# Discovery, written by deploy.sh: "discovery.type: single-node" for a
+# single node; with CLUSTER_HOSTS set, discovery.seed_hosts,
+# network.publish_host and cluster.initial_cluster_manager_nodes.
 discovery.type: single-node
 http.port: 9200
 transport.port: 9300
@@ -24,6 +30,8 @@ plugins.security.ssl.transport.pemtrustedcas_filepath: /usr/share/wazuh-indexer/
 plugins.security.ssl.http.enabled: true
 plugins.security.ssl.transport.enforce_hostname_verification: false
 plugins.security.ssl.transport.resolve_hostname: false
+# Replaced at every container start with the subjects of
+# config/certs/admin.pem and indexer.pem (init-certs.sh).
 plugins.security.authcz.admin_dn:
 - "CN=admin,OU=Wazuh,O=Wazuh,L=California,C=US"
 plugins.security.nodes_dn:
