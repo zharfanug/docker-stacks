@@ -1,0 +1,60 @@
+# Wazuh manager @STACK_NAME@, one node.
+#
+# Written by deploy.sh from the template docker-compose.yml.in and the
+# settings in /stacks/@STACK_NAME@/.env: change a setting there and run
+# deploy.sh again; edits to this file are overwritten. Paths are relative
+# to /stacks/@STACK_NAME@. It reads files in credentials/ (root only), so
+# run docker compose with sudo:
+#   cd /stacks/@STACK_NAME@ && sudo docker compose ps
+name: @STACK_NAME@
+
+services:
+  manager:
+    image: wazuh/wazuh-manager:@WAZUH_VERSION@
+    container_name: @STACK_NAME@
+    hostname: @STACK_NAME@
+    restart: always
+    ports:
+      - "@MANAGER_BIND@:@AGENT_PORT@:1514"
+      - "@MANAGER_BIND@:@ENROLLMENT_PORT@:1515"
+      # The API, for the dashboard: API_BIND (default this host only).
+      - "@API_BIND@:@API_PORT@:55000"
+    # The image's start scripts read these:
+    #   config/@STACK_NAME@-manager.env  INDEXER_URL, Filebeat TLS settings
+    #     (written by deploy.sh from INDEXER_HOSTS)
+    #   credentials/indexer.env  INDEXER_USERNAME, INDEXER_PASSWORD: the
+    #     indexer user for Filebeat and the vulnerability detector
+    #   credentials/manager.env  API_USERNAME, API_PASSWORD: the API user
+    #     the dashboard logs in with
+    env_file:
+      - ./config/@STACK_NAME@-manager.env
+      - ./credentials/indexer.env
+      - ./credentials/manager.env
+    ulimits:
+      nofile:
+        soft: 655360
+        hard: 655360
+    healthcheck:
+      # 401 without credentials means the API is up.
+      test: ["CMD-SHELL", "curl -sk -o /dev/null -w '%{http_code}' https://localhost:55000/ | grep -qE '^(200|401)$$'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
+    volumes:
+      # Everything the manager keeps, under data/ on the data disk. The
+      # image fills an empty folder on its first start (deploy.sh fills
+      # data/etc itself, to set it up before the ports open).
+      - ./data/api-configuration:/var/ossec/api/configuration
+      - ./data/etc:/var/ossec/etc
+      - ./data/logs:/var/ossec/logs
+      - ./data/queue:/var/ossec/queue
+      - ./data/agentless:/var/ossec/agentless
+      - ./data/var-multigroups:/var/ossec/var/multigroups
+      - ./data/integrations:/var/ossec/integrations
+      - ./data/active-response-bin:/var/ossec/active-response/bin
+      - ./data/wodles:/var/ossec/wodles
+      # Filebeat's registry: which alerts it has sent already.
+      - ./data/filebeat:/var/lib/filebeat
+      # The indexer's CA, to check its certificate.
+      - ./config/certs/root-ca.pem:/etc/ssl/root-ca.pem:ro

@@ -10,6 +10,7 @@ place.
 | `scripts/data-disk.sh` | puts `/stacks` on a blank disk (LVM + ext4) |
 | `scripts/harden.sh` | adds `/stacks` and `docker` commands to auditd |
 | `stacks/wazuh-indexer/` | Wazuh indexer, one node or a cluster |
+| `stacks/wazuh-manager/` | Wazuh manager, one node, sends to the indexer |
 
 Start with [docs/deploying.md](docs/deploying.md).
 
