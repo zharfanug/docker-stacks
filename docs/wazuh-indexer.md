@@ -58,7 +58,9 @@ failing at 100 %).
 
 | Path | Content | Owner, mode |
 |---|---|---|
-| `docker-compose.yml`, `.env` | copied from the checkout by `deploy.sh` | root, 0644 |
+| `docker-compose.yml` | written by `deploy.sh` from `docker-compose.yml.in` with the settings filled in; edits are overwritten | root, 0644 |
+| `.env` | the instance's settings, copied from the `.env` given to `deploy.sh` | root, 0644 |
+| `config/` | the folder: root only, so host accounts (the indexer's uid 1000 is often the host's first account) can't read the certificates and keys in it; the container gets them through its bind mounts | root, 0750 |
 | `config/<STACK_NAME>-opensearch.yml` | indexer configuration, written from `opensearch.yml.in`; the node and admin names are filled in at container start | root:1000, 0640 |
 | `init-certs.sh` | runs at every container start: reads the names of `config/certs/indexer.pem` and `admin.pem` and writes the indexer's `opensearch.yml` | root, 0644 |
 | `config/<STACK_NAME>-jvm.env` | JVM heap, written from `INDEXER_HEAP` on every run | root, 0644 |
@@ -85,8 +87,22 @@ Read a password:
 sudo grep '^WAZUH_INDEXER_ADMIN_PASSWORD=' /stacks/<STACK_NAME>/credentials/indexer.env | cut -d= -f2-
 ```
 
-The manager logs in as `admin`, the dashboard as `kibanaserver` (and
-`admin`); both need `config/certs/root-ca.pem` to verify the indexer.
+The manager logs in as `wazuh-manager` (below), the dashboard as
+`kibanaserver` (and `admin`); both need `config/certs/root-ca.pem` to
+verify the indexer.
+
+### User for the Wazuh manager
+
+On the node that holds the passwords, `deploy.sh` also creates the user
+`wazuh-manager` with role `wazuh_manager` (security REST API, admin
+certificate) and adds its password to `credentials/indexer.env`
+(`WAZUH_INDEXER_MANAGER_PASSWORD`). The role may only write the
+`wazuh-alerts-*`, `wazuh-archives-*` and `wazuh-states-*` indices, change
+their settings and mappings, and put index templates and ingest pipelines;
+it can't read other indices or change users. A run on an indexer deployed
+before this user existed creates it; a newer version of the role replaces
+the old one on the next run. Joining nodes skip this step: the user lives
+in the cluster. See [wazuh-manager.md](wazuh-manager.md).
 
 ## Port 9200 is reachable from every network
 
@@ -112,8 +128,8 @@ restrict it. Either:
 
 ```sh
 cd /stacks/<STACK_NAME>
-docker compose ps                      # healthy
-docker compose logs --tail 50
+sudo docker compose ps                      # healthy
+sudo docker compose logs --tail 50
 ```
 
 ```sh
@@ -161,7 +177,7 @@ match):
 ```sh
 sudo rm /stacks/<STACK_NAME>/config/certs/indexer.pem /stacks/<STACK_NAME>/config/certs/indexer-key.pem
 sudo ./deploy.sh
-cd /stacks/<STACK_NAME> && docker compose restart
+cd /stacks/<STACK_NAME> && sudo docker compose restart
 ```
 
 The new certificate is signed by the same root CA, so clients keep
@@ -189,8 +205,8 @@ sudo install -m 0640 -o root -g 1000 wildcard-key.pem $c/indexer-key.pem
 sudo install -m 0640 -o root -g 1000 admin.pem        $c/admin.pem
 sudo install -m 0640 -o root -g 1000 admin-key.pem    $c/admin-key.pem
 sudo install -m 0640 -o root -g 1000 root-ca.pem      $c/root-ca.pem
-cd /stacks/<STACK_NAME> && docker compose restart
-docker compose logs | grep init-certs       # the names now in use
+cd /stacks/<STACK_NAME> && sudo docker compose restart
+sudo docker compose logs | grep init-certs       # the names now in use
 ```
 
 At every start `init-certs.sh` reads the subjects of `indexer.pem` and
@@ -224,12 +240,12 @@ Every node must accept the others' certificates on port 9300
 `/stacks/<STACK_NAME>/config/certs/nodes/` on every node, e.g.
 `idx1.pem`, `idx2.pem`, `idx3.pem`. At every start `init-certs.sh` writes
 the node's own subject and the subject of each `*.pem` there into
-`nodes_dn`; `docker compose logs | grep nodes_dn` shows them. With one
+`nodes_dn`; `sudo docker compose logs | grep nodes_dn` shows them. With one
 shared wildcard certificate the folder can stay empty. A private key in
 the folder stops the container (and `deploy.sh`).
 
 Adding a node later: put its certificate in `config/certs/nodes/` on every
-existing node and restart them one at a time (`docker compose restart`),
+existing node and restart them one at a time (`sudo docker compose restart`),
 then deploy the new node with all the certificates in its own folder.
 
 1. **First node.** Deploy it as usual, put the cluster's certificates in
@@ -418,9 +434,9 @@ restricted as the originals). For the indexes, either stop the stack and
 copy `data/`, or use the indexer's snapshot API.
 
 ```sh
-cd /stacks/<STACK_NAME> && docker compose stop
+cd /stacks/<STACK_NAME> && sudo docker compose stop
 sudo tar -C /stacks -czf /root/<STACK_NAME>-$(date +%F).tgz <STACK_NAME>
-docker compose start
+sudo docker compose start
 ```
 
 ## Upgrade

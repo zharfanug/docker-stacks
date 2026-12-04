@@ -28,7 +28,7 @@ stack's `deploy.sh` copies what the instance needs into its folder.
    disk if the data disk is ever missing.
 
    Without a data disk, `deploy.sh` refuses to run unless
-   `STACKS_ON_SYSTEM_DISK=yes` is set.
+   `STACKS_ON_SYSTEM_DISK=yes` is set (in `.env`).
 
 2. **Audit.** After `/stacks` exists:
 
@@ -59,11 +59,36 @@ stack's `deploy.sh` copies what the instance needs into its folder.
 
 ## Per stack
 
+From a checkout of this repository:
+
 ```sh
 cd stacks/<stack>
-cp .env.example .env      # set STACK_NAME and the stack's settings
+sudo ./deploy.sh          # no .env yet: says which settings to set
+cp .env.example .env      # set STACK_NAME and the stack's other required settings
 sudo ./deploy.sh
 ```
+
+Or with only `deploy.sh`, without a checkout:
+
+```sh
+mkdir wazuh-manager && cd wazuh-manager
+curl -fsSLO https://raw.githubusercontent.com/zharfanug/docker-stacks/main/stacks/wazuh-manager/deploy.sh
+chmod +x deploy.sh
+sudo ./deploy.sh          # downloads .env.example next to it
+cp .env.example .env      # edit
+sudo ./deploy.sh          # downloads the stack's other files, then deploys
+```
+
+`deploy.sh` takes the stack's other files (Compose template, scripts) from
+next to itself; when one is missing it downloads all of them from GitHub,
+at `STACKS_VERSION` (a tag or branch; empty: the latest release, or `main`
+while there is none). Use the same version for `deploy.sh` itself.
+
+`.env` holds plain `KEY=value` lines (quote a value with `"..."` or
+`'...'` if needed); it is read, never run. Before changing anything,
+`deploy.sh` checks every setting and lists every problem at once: values
+that don't fit, required settings that are missing, names that aren't
+settings of the stack (typos). Passwords are never shown.
 
 `STACK_NAME` names the instance: its folder, container, Compose project
 and certificate name. Lowercase letters, digits and `-`, starting with a
@@ -71,8 +96,17 @@ letter, at most 32 characters. Two instances of the same stack need two
 names (and two checkouts or two `.env` files: `sudo ./deploy.sh
 /path/to/other.env`).
 
-`deploy.sh` copies `.env` into `/stacks/<STACK_NAME>/.env`. From then on
-that copy is the instance's settings: edit it and run
+`deploy.sh` copies `.env` into `/stacks/<STACK_NAME>/.env` and writes
+`/stacks/<STACK_NAME>/docker-compose.yml` with the settings filled in (no
+variables), so plain `docker compose` works in that folder:
+
+```sh
+cd /stacks/<STACK_NAME> && sudo docker compose ps     # logs, restart, ...
+```
+
+Don't edit that `docker-compose.yml`: the next run of `deploy.sh`
+overwrites it. From then on `/stacks/<STACK_NAME>/.env` is the instance's
+settings: edit it and run
 
 ```sh
 sudo ./deploy.sh /stacks/<STACK_NAME>/.env
@@ -108,3 +142,4 @@ when that isn't a terminal.
 | Stack | Docs |
 |---|---|
 | `wazuh-indexer` | [wazuh-indexer.md](wazuh-indexer.md) |
+| `wazuh-manager` | [wazuh-manager.md](wazuh-manager.md) |

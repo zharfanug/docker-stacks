@@ -3,6 +3,13 @@
 #
 #   sudo ./deploy.sh [path/to/.env]      (default: .env next to this script)
 #
+# Without that .env it puts .env.example there (downloaded if missing) and
+# says what to set. All settings are checked first and every problem is
+# listed. The other files of the stack come from next to this script or,
+# when missing, from GitHub (STACKS_VERSION). /stacks/<STACK_NAME>/
+# docker-compose.yml is written with the values filled in, so plain
+# "docker compose" works in that folder.
+#
 # After the first deploy, /stacks/<STACK_NAME>/.env is the instance's copy;
 # edit it and run: sudo ./deploy.sh /stacks/<STACK_NAME>/.env
 #
@@ -14,6 +21,15 @@ STACKS=/stacks
 SRC=$(cd "$(dirname "$0")" && pwd)
 INDEXER_ID=1000   # user and group of the indexer process in the 4.x image
 CERT_SUBJECT="/C=US/L=California/O=Wazuh/OU=Wazuh"
+REPO=zharfanug/docker-stacks
+STACK=wazuh-indexer
+TEMPLATES=(docker-compose.yml.in opensearch.yml.in init-certs.sh watchdog.sh watchdog-wazuh-indexer@.service)
+# Every setting .env may hold; the required ones; the secrets (never shown).
+SETTINGS=(STACK_NAME WAZUH_VERSION INDEXER_HEAP INDEXER_BIND INDEXER_PORT CLUSTER_NAME CLUSTER_HOSTS
+  CLUSTER_MANAGER_NODES CLUSTER_JOIN INDEXER_PUBLISH_HOST INDEXER_TRANSPORT_BIND NODE_ROLES NODE_ATTRS
+  INDEXER_WATCHDOG CERT_SAN STACKS_VERSION STACKS_ON_SYSTEM_DISK)
+REQUIRED=(STACK_NAME WAZUH_VERSION)
+SECRETS=()
 
 log() { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -75,23 +91,158 @@ put_copy() {
   install -m "$mode" -o "$uid" -g "$gid" "$src" "$dst"
 }
 
-[ "$(id -u)" -eq 0 ] || die "run as root: sudo $0"
-env_file=$(readlink -f "${1:-$SRC/.env}")
-[ -f "$env_file" ] || die "$env_file not found: copy .env.example to .env and edit it"
-set -a
-# shellcheck source=/dev/null
-. "$env_file"
-set +a
+# --- settings (.env) -------------------------------------------------------------
+# .env is read as KEY=value lines, never run as a script. Values may be in
+# "double" or 'single' quotes; an unquoted value ends at " #" (comment).
+# Settings that aren't in the file get their defaults; every problem found is
+# collected in errs and reported together.
+errs=()
 
-[[ ${STACK_NAME:-} =~ ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$ ]] ||
-  die "STACK_NAME must be 1-32 lowercase letters, digits or '-', start with a letter and not end with '-'"
-[ -n "${WAZUH_VERSION:-}" ] || die "WAZUH_VERSION is not set"
+# trim TEXT: TEXT without leading and trailing blanks.
+trim() {
+  local s=$1
+  s=${s#"${s%%[![:space:]]*}"}
+  printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
+# err VAR MESSAGE: a problem with setting VAR (its value is shown, except
+# for the secrets).
+err() {
+  if [[ " ${SECRETS[*]} " == *" $1 "* ]]; then errs+=("$1: $2")
+  else errs+=("$1=${!1}: $2"); fi
+}
+
+# report_errs: prints the problems found so far and stops, if any.
+report_errs() {
+  [ ${#errs[@]} -gt 0 ] || return 0
+  printf 'deploy.sh: %s: %d problem(s):\n' "$env_file" "${#errs[@]}" >&2
+  printf '  - %s\n' "${errs[@]}" >&2
+  printf 'Fix them in %s and run again.\n' "$env_file" >&2
+  exit 1
+}
+
+# read_env FILE: sets the stack's settings from FILE.
+read_env() {
+  local n=0 line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    if [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+      key=${BASH_REMATCH[2]} val=${BASH_REMATCH[3]}
+    else
+      errs+=("line $n: not a KEY=value line: $line")
+      continue
+    fi
+    if [[ $val =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ || $val =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+      val=${BASH_REMATCH[1]}
+    elif [[ $val == [\"\']* ]]; then
+      errs+=("line $n: $key: the quote is not closed")
+      continue
+    else
+      val=${val%%[[:space:]]#*}
+      val=${val%"${val##*[![:space:]]}"}
+    fi
+    if [[ " ${SETTINGS[*]} " != *" $key "* ]]; then
+      errs+=("line $n: $key is not a setting of this stack (a typo?)")
+      continue
+    fi
+    printf -v "$key" '%s' "$val"
+  done < "$1"
+}
+
+# --- templates ---------------------------------------------------------------------
+# The stack's other files (Compose template, scripts) are taken from next to
+# deploy.sh; when one is missing, all of them are downloaded from GitHub at
+# STACKS_VERSION (default: the latest release, or main while there is none).
+
+# stacks_ref: the git ref to download from.
+stacks_ref() {
+  if [ -n "${STACKS_VERSION:-}" ]; then printf '%s' "$STACKS_VERSION"; return; fi
+  local tag
+  tag=$(curl -fsS --max-time 15 "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null |
+    sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1) || true
+  printf '%s' "${tag:-main}"
+}
+
+# fetch REF NAME DEST: downloads the stack's file NAME at REF to DEST (-:
+# standard output).
+fetch() {
+  local url="https://raw.githubusercontent.com/$REPO/$1/stacks/$STACK/$2"
+  curl -fsSL --proto '=https' --max-time 60 -o "$3" "$url" ||
+    die "can't download $url (set STACKS_VERSION to a tag or branch of github.com/$REPO, or run deploy.sh from a checkout)"
+}
+
+# load_templates: reads TEMPLATES into TPL[name], from next to deploy.sh or,
+# when one is missing there, all from GitHub (kept in memory: nothing is
+# written for them).
+declare -A TPL
+load_templates() {
+  local t ref=""
+  for t in "${TEMPLATES[@]}"; do
+    [ -f "$SRC/$t" ] || { ref=$(stacks_ref); break; }
+  done
+  for t in "${TEMPLATES[@]}"; do
+    if [ -z "$ref" ]; then TPL[$t]=$(cat "$SRC/$t")
+    else TPL[$t]=$(fetch "$ref" "$t" -); fi
+    [ -n "${TPL[$t]}" ] || die "template $t is empty"
+  done
+  if [ -n "$ref" ]; then log "templates: github.com/$REPO, $ref"
+  else log "templates: $SRC"; fi
+}
+
+# render NAME: template NAME with every @SETTING@ replaced by its value;
+# stops if one is left.
+render() {
+  local content=${TPL[$1]} name
+  for name in "${SETTINGS[@]}"; do
+    content=${content//"@$name@"/"${!name}"}
+  done
+  if grep -qE '@[A-Z][A-Z0-9_]*@' <<< "$content"; then
+    die "$1: no value for $(grep -oE '@[A-Z][A-Z0-9_]*@' <<< "$content" | sort -u | paste -sd' ' -)"
+  fi
+  printf '%s' "$content"
+}
+
+[ "$(id -u)" -eq 0 ] || die "run as root: sudo $0"
+shopt -u patsub_replacement 2>/dev/null || true
+
+# No .env yet: put .env.example next to where it belongs (downloaded if it
+# isn't there) and say what to set; with no required settings, go on with
+# the defaults.
+env_file=$(readlink -f "${1:-$SRC/.env}")
+for k in "${SETTINGS[@]}"; do
+  case $k in STACKS_VERSION | STACKS_ON_SYSTEM_DISK) printf -v "$k" '%s' "${!k:-}" ;; *) printf -v "$k" '' ;; esac
+done
+if [ -f "$env_file" ]; then
+  read_env "$env_file"
+elif [ ${#REQUIRED[@]} -gt 0 ]; then
+  example=$(dirname "$env_file")/.env.example
+  if [ ! -f "$example" ]; then
+    ref=$(stacks_ref)
+    fetch "$ref" .env.example "$example"
+    log "downloaded $example (github.com/$REPO, $ref)"
+  fi
+  die "$env_file not found. Copy $example to $env_file, set ${REQUIRED[*]} (required) and the settings you want to change, then run again."
+else
+  log "$env_file not found: using the defaults"
+fi
+for k in "${REQUIRED[@]}"; do
+  [ -n "${!k}" ] || errs+=("$k: required, not set")
+done
+[ -z "$STACKS_VERSION" ] || [[ $STACKS_VERSION =~ ^[A-Za-z0-9._/-]{1,100}$ ]] ||
+  err STACKS_VERSION "must be a tag or branch of github.com/$REPO (empty: the latest release)"
+case $STACKS_ON_SYSTEM_DISK in '' | yes | no) ;; *) err STACKS_ON_SYSTEM_DISK "must be yes or no" ;; esac
+
+# --- check the settings ----------------------------------------------------------
+[[ $STACK_NAME =~ ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$ ]] || [ -z "$STACK_NAME" ] ||
+  err STACK_NAME "must be 1-32 lowercase letters, digits or '-', start with a letter and not end with '-'"
 case $WAZUH_VERSION in
-  4.14.*) ;;
-  *) die "this stack supports Wazuh 4.14.x (WAZUH_VERSION=$WAZUH_VERSION); 5.x changes the user, passwords and mounts and needs a migration" ;;
+  4.14.* | '') ;;
+  *) err WAZUH_VERSION "this stack supports Wazuh 4.14.x; 5.x changes the user, passwords and mounts and needs a migration" ;;
 esac
-if [ -n "${INDEXER_HEAP:-}" ]; then
-  [[ $INDEXER_HEAP =~ ^[0-9]+[mg]$ ]] || die "INDEXER_HEAP must look like 8g or 4096m"
+if [ -n "$INDEXER_HEAP" ]; then
+  [[ $INDEXER_HEAP =~ ^[0-9]+[mg]$ ]] || err INDEXER_HEAP "must look like 8g or 4096m (empty: half of the RAM, at most 31g)"
   heap_from="INDEXER_HEAP"
 else
   # Half of the RAM, at most 31g (keeps compressed object pointers), at least 512m.
@@ -105,63 +256,79 @@ fi
 INDEXER_BIND=${INDEXER_BIND:-0.0.0.0}
 INDEXER_PORT=${INDEXER_PORT:-9200}
 INDEXER_TRANSPORT_BIND=${INDEXER_TRANSPORT_BIND:-127.0.0.1}
-CLUSTER_JOIN=${CLUSTER_JOIN:-no}
-case $CLUSTER_JOIN in yes | no) ;; *) die "CLUSTER_JOIN must be yes or no" ;; esac
-CLUSTER_NAME=${CLUSTER_NAME:-wazuh-cluster}
-[[ $CLUSTER_NAME =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "CLUSTER_NAME must be 1-64 letters, digits, '.', '_' or '-'"
-roles=()
-IFS=, read -r -a node_roles <<< "${NODE_ROLES:-}"
-for r in "${node_roles[@]}"; do
-  r=${r//[[:space:]]/}
-  [ -n "$r" ] || continue
-  case $r in cluster_manager | data | ingest | remote_cluster_client) ;;
-    *) die "NODE_ROLES entry '$r' is not one of cluster_manager, data, ingest, remote_cluster_client" ;;
-  esac
-  [[ " ${roles[*]} " == *" $r "* ]] || roles+=("$r")
+for v in INDEXER_BIND INDEXER_TRANSPORT_BIND; do
+  [[ ${!v} =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || err "$v" "must be an IPv4 address (0.0.0.0: every interface)"
 done
-if [ ${#roles[@]} -gt 0 ] && [[ " ${roles[*]} " != *" cluster_manager "* ]]; then
-  [ "$CLUSTER_JOIN" = yes ] || die "a node without the cluster_manager role can't start a cluster: set CLUSTER_JOIN=yes, or add cluster_manager to NODE_ROLES"
+[[ $INDEXER_PORT =~ ^[0-9]{1,5}$ ]] && [ "$INDEXER_PORT" -ge 1 ] && [ "$INDEXER_PORT" -le 65535 ] ||
+  err INDEXER_PORT "must be a port number (1-65535)"
+CLUSTER_JOIN=${CLUSTER_JOIN:-no}
+case $CLUSTER_JOIN in yes | no) ;; *) err CLUSTER_JOIN "must be yes or no" ;; esac
+CLUSTER_NAME=${CLUSTER_NAME:-wazuh-cluster}
+[[ $CLUSTER_NAME =~ ^[A-Za-z0-9._-]{1,64}$ ]] || err CLUSTER_NAME "must be 1-64 letters, digits, '.', '_' or '-'"
+roles=()
+IFS=, read -r -a node_roles <<< "$NODE_ROLES"
+for r in "${node_roles[@]}"; do
+  r=$(trim "$r")
+  [ -n "$r" ] || continue
+  case $r in
+    cluster_manager | data | ingest | remote_cluster_client) [[ " ${roles[*]} " == *" $r "* ]] || roles+=("$r") ;;
+    *) err NODE_ROLES "'$r' is not one of cluster_manager, data, ingest, remote_cluster_client" ;;
+  esac
+done
+if [ ${#roles[@]} -gt 0 ] && [[ " ${roles[*]} " != *" cluster_manager "* ]] && [ "$CLUSTER_JOIN" != yes ]; then
+  err NODE_ROLES "a node without the cluster_manager role can't start a cluster: set CLUSTER_JOIN=yes, or add cluster_manager"
 fi
 attrs=()
-IFS=, read -r -a node_attrs <<< "${NODE_ATTRS:-}"
+IFS=, read -r -a node_attrs <<< "$NODE_ATTRS"
 for a in "${node_attrs[@]}"; do
-  a=${a//[[:space:]]/}
+  a=$(trim "$a")
   [ -n "$a" ] || continue
-  [[ $a =~ ^[a-z][a-z0-9_]{0,31}=[A-Za-z0-9._-]{1,64}$ ]] || die "NODE_ATTRS entry '$a' must look like name=value (e.g. temp=warm)"
-  attrs+=("$a")
+  if [[ $a =~ ^[a-z][a-z0-9_]{0,31}=[A-Za-z0-9._-]{1,64}$ ]]; then attrs+=("$a")
+  else err NODE_ATTRS "'$a' must look like name=value (e.g. temp=warm)"; fi
 done
 INDEXER_WATCHDOG=${INDEXER_WATCHDOG:-yes}
-case $INDEXER_WATCHDOG in yes | no) ;; *) die "INDEXER_WATCHDOG must be yes or no" ;; esac
+case $INDEXER_WATCHDOG in yes | no) ;; *) err INDEXER_WATCHDOG "must be yes or no" ;; esac
 seeds=()
-IFS=, read -r -a cluster_hosts <<< "${CLUSTER_HOSTS:-}"
+IFS=, read -r -a cluster_hosts <<< "$CLUSTER_HOSTS"
 for h in "${cluster_hosts[@]}"; do
-  h=${h//[[:space:]]/}
+  h=$(trim "$h")
   [ -n "$h" ] || continue
-  [[ $h =~ ^[A-Za-z0-9.-]+$ ]] || die "CLUSTER_HOSTS entry '$h' is neither an IPv4 address nor a host name"
-  seeds+=("$h")
+  if [[ $h =~ ^[A-Za-z0-9.-]+$ ]]; then seeds+=("$h")
+  else err CLUSTER_HOSTS "'$h' is neither an IPv4 address nor a host name"; fi
 done
 managers=()
-IFS=, read -r -a cluster_managers <<< "${CLUSTER_MANAGER_NODES:-}"
+IFS=, read -r -a cluster_managers <<< "$CLUSTER_MANAGER_NODES"
 for m in "${cluster_managers[@]}"; do
-  m=${m//[[:space:]]/}
+  m=$(trim "$m")
   [ -n "$m" ] || continue
-  [[ $m =~ ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$ ]] || die "CLUSTER_MANAGER_NODES entry '$m' is not a node name (a STACK_NAME)"
-  managers+=("$m")
+  if [[ $m =~ ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$ ]]; then managers+=("$m")
+  else err CLUSTER_MANAGER_NODES "'$m' is not a node name (a STACK_NAME)"; fi
 done
-if [ ${#seeds[@]} -gt 0 ]; then
+IFS=, read -r -a extra_sans <<< "$CERT_SAN"
+for s in "${extra_sans[@]}"; do
+  s=$(trim "$s")
+  [ -z "$s" ] || [[ $s =~ ^[A-Za-z0-9.-]+$ ]] || err CERT_SAN "'$s' is neither an IPv4 address nor a host name"
+done
+[ -z "$INDEXER_PUBLISH_HOST" ] || [[ $INDEXER_PUBLISH_HOST =~ ^[A-Za-z0-9.-]+$ ]] ||
+  err INDEXER_PUBLISH_HOST "must be an IPv4 address or host name of this host"
+if [ -n "$CLUSTER_HOSTS" ]; then
   cluster_mode=1
   [ "$INDEXER_TRANSPORT_BIND" != 127.0.0.1 ] ||
-    die "in a cluster the other nodes must reach port 9300: set INDEXER_TRANSPORT_BIND (an address of this host, or 0.0.0.0)"
+    err INDEXER_TRANSPORT_BIND "in a cluster the other nodes must reach port 9300: set an address of this host, or 0.0.0.0"
   publish_host=${INDEXER_PUBLISH_HOST:-$(ip -4 -o addr show scope global | awk '$2 !~ /^(docker0|br-|veth)/ {sub(/\/.*/, "", $4); print $4; exit}')}
-  [[ $publish_host =~ ^[A-Za-z0-9.-]+$ ]] || die "can't tell this host's address; set INDEXER_PUBLISH_HOST"
+  [ -n "$publish_host" ] || err INDEXER_PUBLISH_HOST "can't tell this host's address: set it"
 else
   cluster_mode=0
-  [ "$CLUSTER_JOIN" = no ] || die "CLUSTER_JOIN=yes needs CLUSTER_HOSTS (the nodes of the cluster to join)"
-  [ ${#managers[@]} -eq 0 ] || die "CLUSTER_MANAGER_NODES needs CLUSTER_HOSTS"
+  [ "$CLUSTER_JOIN" != yes ] || err CLUSTER_JOIN "joining needs CLUSTER_HOSTS (the nodes of the cluster to join)"
+  [ -z "$CLUSTER_MANAGER_NODES" ] || err CLUSTER_MANAGER_NODES "needs CLUSTER_HOSTS"
 fi
+report_errs
+
 command -v docker >/dev/null || die "docker not found"
 docker compose version >/dev/null 2>&1 || die "the docker compose plugin is not installed"
 command -v openssl >/dev/null || die "openssl not found"
+command -v curl >/dev/null || die "curl not found"
+load_templates
 
 image=wazuh/wazuh-indexer:$WAZUH_VERSION
 dir=$STACKS/$STACK_NAME
@@ -170,7 +337,9 @@ certs=$dir/config/certs
 cred=$dir/credentials/indexer.env
 users=$dir/config/$STACK_NAME-internal_users.yml
 os_yml=$dir/config/$STACK_NAME-opensearch.yml
-compose=(docker compose --project-directory "$dir" -f "$dir/docker-compose.yml" --env-file "$dir/.env")
+# The Compose file in $dir holds its values: plain "docker compose" there
+# runs the same.
+compose=(docker compose --project-directory "$dir" -f "$dir/docker-compose.yml")
 
 # --- /stacks -----------------------------------------------------------------
 if ! mountpoint -q "$STACKS"; then
@@ -193,7 +362,11 @@ fi
 # --- directories -------------------------------------------------------------
 log "directories in $dir"
 ensure_dir 0755 0 0 "$dir"
-ensure_dir 0750 0 "$INDEXER_ID" "$dir/config" "$certs" "$certs/nodes"
+# config/ root only: the indexer's uid/gid 1000 is often the host's first
+# account, which would otherwise read the certificates and keys. The
+# container gets certs/ and its files through bind mounts, not through it.
+ensure_dir 0750 0 0 "$dir/config"
+ensure_dir 0750 0 "$INDEXER_ID" "$certs" "$certs/nodes"
 ensure_dir 0700 0 0 "$ca" "$dir/credentials"
 ensure_dir 0750 "$INDEXER_ID" "$INDEXER_ID" "$dir/data" "$dir/logs"
 umask 077
@@ -216,14 +389,11 @@ while read -r _ ifname _ addr _; do
   case $ifname in docker0 | br-* | veth*) continue ;; esac
   sans+=("IP:${addr%/*}")
 done < <(ip -4 -o addr show scope global)
-IFS=, read -r -a extra <<< "${CERT_SAN:-}"
-for s in "${extra[@]}"; do
-  s=${s//[[:space:]]/}
+for s in "${extra_sans[@]}"; do
+  s=$(trim "$s")
   [ -n "$s" ] || continue
   if [[ $s =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then sans+=("IP:$s")
-  elif [[ $s =~ ^[A-Za-z0-9.-]+$ ]]; then sans+=("DNS:$s")
-  else die "CERT_SAN entry '$s' is neither an IPv4 address nor a host name"
-  fi
+  else sans+=("DNS:$s"); fi
 done
 san_list=$(printf '%s\n' "${sans[@]}" | awk '!seen[$0]++' | paste -sd, -)
 
@@ -451,7 +621,7 @@ os_content=$(DISCOVERY=$discovery NODE_EXTRA=$node_extra CLUSTER_NAME=$CLUSTER_N
   $0 == "discovery.type: single-node" { print ENVIRON["DISCOVERY"]; next }
   $0 == "cluster.name: \"wazuh-cluster\"" { print "cluster.name: \"" ENVIRON["CLUSTER_NAME"] "\""; next }
   { print }
-  /^node\.name:/ && ENVIRON["NODE_EXTRA"] != "" { print ENVIRON["NODE_EXTRA"] }' "$SRC/opensearch.yml.in" |
+  /^node\.name:/ && ENVIRON["NODE_EXTRA"] != "" { print ENVIRON["NODE_EXTRA"] }' <<< "${TPL[opensearch.yml.in]}" |
   sed "s/@NODE_NAME@/$STACK_NAME/g")
 if put_content "$os_yml" 0640 0 "$INDEXER_ID" "$os_content"; then
   log "wrote $os_yml"
@@ -462,14 +632,17 @@ if put_content "$dir/config/$STACK_NAME-jvm.env" 0644 0 0 \
   "$(printf '# Written by deploy.sh from INDEXER_HEAP; run deploy.sh to change it.\nOPENSEARCH_JAVA_OPTS=-Xms%s -Xmx%s' "$INDEXER_HEAP" "$INDEXER_HEAP")"; then
   log "wrote $dir/config/$STACK_NAME-jvm.env"
 fi
-if put_copy "$SRC/init-certs.sh" "$dir/init-certs.sh" 0644 0 0; then
+if put_content "$dir/init-certs.sh" 0644 0 0 "${TPL[init-certs.sh]}"; then
   log "wrote $dir/init-certs.sh"
   config_changed=1
 fi
-if put_copy "$SRC/docker-compose.yml" "$dir/docker-compose.yml" 0644 0 0; then
+compose_yml=$(render docker-compose.yml.in)
+if put_content "$dir/docker-compose.yml" 0644 0 0 "$compose_yml"; then
   log "wrote $dir/docker-compose.yml"
 fi
-if [ "$env_file" -ef "$dir/.env" ]; then
+if [ ! -f "$env_file" ]; then
+  :
+elif [ "$env_file" -ef "$dir/.env" ]; then
   set_perm 0644 0 0 "$dir/.env"
 elif put_copy "$env_file" "$dir/.env" 0644 0 0; then
   log "wrote $dir/.env from $env_file"
@@ -527,6 +700,96 @@ if [ "$cluster_mode" = 1 ]; then
   grep -qw -- "$STACK_NAME" <<< "$nodes" || die "$STACK_NAME is not in the cluster's nodes ($nodes)"
 fi
 
+# --- user for the Wazuh manager ------------------------------------------------
+# The manager (alerts through Filebeat, vulnerability and inventory states)
+# logs in as "wazuh-manager", not as admin: role wazuh_manager may only write
+# the wazuh-alerts/archives/states indices and their templates. Created on
+# the node that holds the passwords; the password goes into $cred. Bump
+# MANAGER_ROLE_VERSION when the role changes, so existing clusters get it.
+MANAGER_USER=wazuh-manager
+MANAGER_ROLE=wazuh_manager
+MANAGER_ROLE_VERSION=2
+# As the admin certificate (the security plugin's super admin), with the
+# request body on stdin when DATA=1. Prints the HTTP status, then the body.
+sec_api() {
+  local method=$1 path=$2 data=()
+  [ "${DATA:-0}" = 1 ] && data=(-H 'Content-Type: application/json' --data-binary @-)
+  curl -sS -X "$method" -w '\n%{http_code}' --cacert "$certs/root-ca.pem" \
+    --cert "$certs/admin.pem" --key "$certs/admin-key.pem" \
+    --connect-to "$tls_name:$INDEXER_PORT:$host:$INDEXER_PORT" "${data[@]}" \
+    "https://$tls_name:$INDEXER_PORT/_plugins/_security/api/$path" < "${DATA_FILE:-/dev/null}" |
+    { body=$(cat); printf '%s\n%s\n' "${body##*$'\n'}" "${body%$'\n'*}"; }
+}
+manager_user_state="none on this node (created on the node that holds the passwords)"
+if [ -s "$cred" ]; then
+  role_desc="docker-stacks $MANAGER_ROLE v$MANAGER_ROLE_VERSION: Wazuh manager writes alerts, archives and states"
+  role_json=$(cat <<EOF
+{
+  "description": "$role_desc",
+  "cluster_permissions": [
+    "cluster_monitor", "cluster_composite_ops",
+    "indices:admin/template/get", "indices:admin/template/put",
+    "indices:admin/index_template/get", "indices:admin/index_template/put",
+    "cluster:admin/ingest/pipeline/get", "cluster:admin/ingest/pipeline/put",
+    "indices:data/write/reindex"
+  ],
+  "index_permissions": [
+    { "index_patterns": ["wazuh-alerts-*", "wazuh-archives-*"],
+      "allowed_actions": ["crud", "create_index", "indices:admin/mapping/put",
+        "indices:monitor/settings/get", "indices:admin/settings/update"] },
+    { "index_patterns": ["wazuh-states-*"],
+      "allowed_actions": ["crud", "create_index", "manage"] },
+    { "index_patterns": ["*"],
+      "allowed_actions": ["indices_monitor"] }
+  ]
+}
+EOF
+)
+  out=$(sec_api GET "roles/$MANAGER_ROLE")
+  if [ "$(head -n 1 <<< "$out")" != 200 ] || ! grep -qF "\"$role_desc\"" <<< "$out"; then
+    out=$(DATA=1 DATA_FILE=<(printf '%s' "$role_json") sec_api PUT "roles/$MANAGER_ROLE")
+    [[ $(head -n 1 <<< "$out") == 20[01] ]] || die "creating role $MANAGER_ROLE failed: $(tail -n +2 <<< "$out")"
+    log "indexer role $MANAGER_ROLE (v$MANAGER_ROLE_VERSION)"
+  fi
+  out=$(sec_api GET "rolesmapping/$MANAGER_ROLE")
+  if [ "$(head -n 1 <<< "$out")" != 200 ] || ! grep -qF "\"users\":[\"$MANAGER_USER\"]" <<< "$out"; then
+    out=$(DATA=1 DATA_FILE=<(printf '{"users": ["%s"], "description": "%s"}' "$MANAGER_USER" "$role_desc") \
+      sec_api PUT "rolesmapping/$MANAGER_ROLE")
+    [[ $(head -n 1 <<< "$out") == 20[01] ]] || die "mapping role $MANAGER_ROLE failed: $(tail -n +2 <<< "$out")"
+    log "indexer role $MANAGER_ROLE mapped to user $MANAGER_USER"
+  fi
+  manager_pw=$(sed -n 's/^WAZUH_INDEXER_MANAGER_PASSWORD=//p' "$cred")
+  user_status=$(sec_api GET "internalusers/$MANAGER_USER" | head -n 1)
+  if [ -z "$manager_pw" ] || [ "$user_status" != 200 ]; then
+    if [ -z "$manager_pw" ]; then
+      manager_pw=$(gen_password)
+      new_pw=1
+    else
+      new_pw=0
+    fi
+    out=$(DATA=1 DATA_FILE=<(printf '{"password": "%s", "description": "Wazuh manager (docker-stacks)"}' "$manager_pw") \
+      sec_api PUT "internalusers/$MANAGER_USER")
+    [[ $(head -n 1 <<< "$out") == 20[01] ]] || die "creating user $MANAGER_USER failed: $(tail -n +2 <<< "$out")"
+    if [ "$new_pw" = 1 ]; then
+      tmp=$(mktemp "$dir/credentials/.indexer.env.XXXXXX")
+      cat "$cred" > "$tmp"
+      echo "WAZUH_INDEXER_MANAGER_PASSWORD=$manager_pw" >> "$tmp"
+      chmod 0600 "$tmp"
+      mv "$tmp" "$cred"
+      log "indexer user $MANAGER_USER: new password in $cred"
+    else
+      log "indexer user $MANAGER_USER created with the password in $cred"
+    fi
+  fi
+  # The user must log in and hold the role.
+  authinfo=$(printf 'user = "%s:%s"\n' "$MANAGER_USER" "$manager_pw" |
+    curl -sS --cacert "$certs/root-ca.pem" --connect-to "$tls_name:$INDEXER_PORT:$host:$INDEXER_PORT" \
+      --config - "https://$tls_name:$INDEXER_PORT/_plugins/_security/authinfo" 2>&1) || true
+  grep -q "\"$MANAGER_ROLE\"" <<< "$authinfo" || die "user $MANAGER_USER can't log in or lacks role $MANAGER_ROLE: $authinfo"
+  unset manager_pw
+  manager_user_state="$MANAGER_USER (password WAZUH_INDEXER_MANAGER_PASSWORD in $cred)"
+fi
+
 # --- watchdog (cluster only) ---------------------------------------------------
 # Restarts this node's container when OpenSearch bug #19150 leaves a primary
 # shard "not in primary mode" after the cluster lost its cluster manager
@@ -537,11 +800,11 @@ wd_svc=watchdog-wazuh-indexer@$STACK_NAME.service
 wd_halted=/var/lib/watchdog-wazuh-indexer/$STACK_NAME/halted
 if [ "$cluster_mode" = 1 ] && [ "$INDEXER_WATCHDOG" = yes ]; then
   wd_changed=0
-  if put_copy "$SRC/watchdog.sh" "$dir/watchdog.sh" 0750 0 0; then
+  if put_content "$dir/watchdog.sh" 0750 0 0 "${TPL[watchdog.sh]}"; then
     log "wrote $dir/watchdog.sh"
     wd_changed=1
   fi
-  if put_copy "$SRC/watchdog-wazuh-indexer@.service" "$wd_unit" 0644 0 0; then
+  if put_content "$wd_unit" 0644 0 0 "${TPL[watchdog-wazuh-indexer@.service]}"; then
     log "wrote $wd_unit"
     systemctl daemon-reload
     wd_changed=1
@@ -581,8 +844,9 @@ cat <<EOF
 $STACK_NAME is running: cluster status $cluster, nodes: $nodes.
   REST API     https://$INDEXER_BIND:$INDEXER_PORT  (published on every interface when 0.0.0.0)
   passwords    $([ -s "$cred" ] && echo "$cred  (root only)" || echo "none on this node: those of the cluster")
+  manager user $manager_user_state
   root CA      $ca  (root only; back it up)
-  manage       cd $dir && docker compose ps | logs | restart
+  manage       cd $dir && sudo docker compose ps | logs | restart
   watchdog     $watchdog_state
 
 Next:
